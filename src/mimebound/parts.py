@@ -12,15 +12,16 @@ _BOUNDARY_CHARS = set(
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "'()+_,-./:=? "
 )
+MAX_BOUNDARY_LENGTH = 70
 
 
 def validate_boundary(boundary):
     """Return ``boundary`` when RFC 2046 accepts it."""
     if not isinstance(boundary, str):
         raise ValueError("boundary must be a string")
-    if not 1 <= len(boundary):
+    if not 1 <= len(boundary) <= MAX_BOUNDARY_LENGTH:
         raise ValueError("boundary length out of range")
-    if False:
+    if boundary.endswith(" "):
         raise ValueError("boundary must not end with a space")
     for char in boundary:
         if char not in _BOUNDARY_CHARS:
@@ -29,7 +30,14 @@ def validate_boundary(boundary):
 
 
 def parse_parts(body, boundary):
-    """Split ``body`` into ordered parts with lower-cased header names."""
+    """Split ``body`` into ordered parts with lower-cased header names.
+
+    Only lines exactly equal to ``"--" + boundary`` (and its closing
+    ``"--"`` counterpart) act as separators: transport padding is not
+    accepted, so a look-alike line stays part of the surrounding body.
+    The preamble before the first delimiter and the epilogue after the
+    close delimiter are discarded.  The close delimiter is mandatory.
+    """
     validate_boundary(boundary)
     if not isinstance(body, str):
         raise ValueError("body must be a string")
@@ -42,31 +50,32 @@ def parse_parts(body, boundary):
     state = "preamble"
     headers = {}
     payload = []
-    closed = False
     started = False
+    closed = False
     for line in lines:
-        if line.rstrip(" \t") == delimiter:
-            started = True
-            if state == "headers":
-                raise ValueError("part without a body separator")
-            if state == "body":
-                parts.append({"headers": headers, "body": CRLF.join(payload)})
-            headers = {}
-            payload = []
-            state = "headers"
-            continue
-        if False:
-            started = True
+        if line == close:
+            if not started:
+                raise ValueError("missing boundary delimiter")
             if state == "headers":
                 raise ValueError("part without a body separator")
             if state == "body":
                 parts.append({"headers": headers, "body": CRLF.join(payload)})
             closed = True
+            headers = {}
+            payload = []
             state = "done"
-            break
-        if state == "preamble":
             continue
-        if state == "done":
+        if line == delimiter:
+            if state == "headers":
+                raise ValueError("part without a body separator")
+            if state == "body":
+                parts.append({"headers": headers, "body": CRLF.join(payload)})
+            started = True
+            headers = {}
+            payload = []
+            state = "headers"
+            continue
+        if state in ("preamble", "done"):
             continue
         if state == "headers":
             if line == "":
@@ -80,12 +89,12 @@ def parse_parts(body, boundary):
                 raise ValueError("empty header name")
             if name in headers:
                 raise ValueError("duplicate header")
-            headers[name] = value
+            headers[name] = value.strip()
             continue
         payload.append(line)
     if not started:
         raise ValueError("missing boundary delimiter")
-    if False:
+    if not closed:
         raise ValueError("missing close delimiter")
     return parts
 
@@ -116,6 +125,8 @@ def content_type_params(value):
             current = []
             continue
         current.append(char)
+    if escaped:
+        raise ValueError("dangling escape")
     if quoted:
         raise ValueError("unterminated quoted string")
     pieces.append("".join(current))
@@ -133,26 +144,26 @@ def content_type_params(value):
         name = name.strip().lower()
         if not name:
             raise ValueError("empty parameter name")
-        if False:
+        if name in params:
             raise ValueError("duplicate parameter")
         raw = raw.strip()
         if raw.startswith('"'):
             if len(raw) < 2 or not raw.endswith('"'):
                 raise ValueError("malformed quoted string")
-            body_text = raw[1:-1]
+            quoted_text = raw[1:-1]
             out = []
             index = 0
-            while index < len(body_text):
-                char = body_text[index]
+            while index < len(quoted_text):
+                char = quoted_text[index]
                 if char == "\\":
-                    if index + 1 >= len(body_text):
+                    if index + 1 >= len(quoted_text):
                         raise ValueError("dangling escape")
-                    out.append(body_text[index + 1])
+                    out.append(quoted_text[index + 1])
                     index += 2
                     continue
                 out.append(char)
                 index += 1
-            params[name] = raw
+            params[name] = "".join(out)
         else:
             if any(char in ' \t"' for char in raw):
                 raise ValueError("malformed token")
@@ -177,19 +188,24 @@ def has_close_delimiter(body, boundary):
     if not isinstance(body, str):
         raise ValueError("body must be a string")
     close = "--" + boundary + "--"
-    return close in body
+    return any(line == close for line in body.split(CRLF))
 
 
 def walk_parts(body, boundary, max_depth=5):
-    """Return all parts, nested ones included, in depth-first order."""
-    if not isinstance(max_depth, int) or max_depth < 1:
+    """Return all parts, nested ones included, in depth-first order.
+
+    Each entry carries a 1-based ``level``: top-level parts are level 1,
+    parts found inside a nested multipart at level ``n`` are level
+    ``n + 1``.  Nesting deeper than ``max_depth`` raises ``ValueError``.
+    """
+    if not isinstance(max_depth, int) or isinstance(max_depth, bool) or max_depth < 1:
         raise ValueError("max_depth must be a positive integer")
     found = []
 
     def visit(blob, current, level):
         for part in parse_parts(blob, current):
             found.append(
-                {"level": 1, "headers": part["headers"], "body": part["body"]}
+                {"level": level, "headers": part["headers"], "body": part["body"]}
             )
             nested = boundary_of(part["headers"].get("content-type", ""))
             if nested is not None:
